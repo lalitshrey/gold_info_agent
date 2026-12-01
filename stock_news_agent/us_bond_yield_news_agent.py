@@ -1,18 +1,33 @@
+import asyncio
 import argparse
+import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import datetime as dt
 import html as html_lib
 import json
+import logging
 import re
-import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+import uvicorn
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse
+from fastapi.templating import Jinja2Templates
+
 
 _BASE_DIR = Path(__file__).resolve().parent
 _DEFAULT_OUTPUT = _BASE_DIR / "bond_yield_news.json"
+_TEMPLATES_DIR = _BASE_DIR / "templates"
+_REFRESH_INTERVAL_SECONDS = 3600
+_LIMIT_PER_QUERY = 10
+_logger = logging.getLogger(__name__)
+_templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+_data_cache: Dict[str, Any] | None = None
+_refresh_lock = asyncio.Lock()
 
 _TAGS_RE = re.compile(r"<[^>]+>")
 
@@ -65,12 +80,14 @@ def fetch_google_news(query: str, limit: int = 10) -> List[Dict[str, Any]]:
         request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(request, timeout=20) as response:
             xml_text = response.read().decode("utf-8", errors="replace")
-    except Exception:
+    except Exception as error:
+        _logger.warning("Google News fetch failed for query %r: %s", query, error)
         return articles
 
     try:
         root = ET.fromstring(xml_text)
-    except ET.ParseError:
+    except ET.ParseError as error:
+        _logger.warning("Google News returned invalid RSS for query %r: %s", query, error)
         return articles
 
     for item in root.findall("./channel/item")[:limit]:
@@ -109,9 +126,13 @@ def fetch_google_news(query: str, limit: int = 10) -> List[Dict[str, Any]]:
 
 
 def fetch_bond_yield_news(limit_per_query: int = 10) -> List[Dict[str, Any]]:
-    collected: List[Dict[str, Any]] = []
-    for query in _build_queries():
-        collected.extend(fetch_google_news(query, limit=limit_per_query))
+    queries = _build_queries()
+    with ThreadPoolExecutor(max_workers=len(queries)) as executor:
+        results = executor.map(
+            lambda query: fetch_google_news(query, limit=limit_per_query),
+            queries,
+        )
+        collected = [article for articles in results for article in articles]
 
     seen: set[str] = set()
     unique: List[Dict[str, Any]] = []
@@ -131,14 +152,13 @@ def fetch_bond_yield_news(limit_per_query: int = 10) -> List[Dict[str, Any]]:
 
 def fetch_us_bond_yields() -> Dict[str, float]:
     symbols = {
-        "US 1Y": "^IRX",
-        "US 2Y": "^FVX",
+        "US 13W": "^IRX",
         "US 5Y": "^FVX",
         "US 10Y": "^TNX",
+        "US 30Y": "^TYX",
     }
-    results: Dict[str, float] = {}
-
-    for label, symbol in symbols.items():
+    def fetch_yield(item: tuple[str, str]) -> tuple[str, float | None]:
+        label, symbol = item
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range=1d&interval=1m"
         try:
             request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
@@ -148,30 +168,42 @@ def fetch_us_bond_yields() -> Dict[str, float]:
             meta = result.get("meta", {})
             value = meta.get("regularMarketPrice")
             if value is not None:
-                results[label] = float(value)
-        except Exception:
-            continue
+                return label, float(value)
+        except Exception as error:
+            _logger.warning("Could not fetch %s Treasury yield: %s", label, error)
+        return label, None
 
+    with ThreadPoolExecutor(max_workers=len(symbols)) as executor:
+        results = dict(
+            (label, value)
+            for label, value in executor.map(fetch_yield, symbols.items())
+            if value is not None
+        )
     return results
 
 
-def run_once(output_file: str | Path = _DEFAULT_OUTPUT, limit_per_query: int = 10) -> Dict[str, Any]:
-    payload = {
+def collect_data(limit_per_query: int = 10) -> Dict[str, Any]:
+    """Fetch bond-yield news and current yield values."""
+    articles = fetch_bond_yield_news(limit_per_query=limit_per_query)
+    return {
         "agent": "us_bond_yield_news_agent",
         "fetched_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-        "count": 0,
-        "articles": [],
-        "bond_yields": {},
+        "count": len(articles),
+        "articles": articles,
+        "bond_yields": fetch_us_bond_yields(),
     }
 
-    articles = fetch_bond_yield_news(limit_per_query=limit_per_query)
-    payload["count"] = len(articles)
-    payload["articles"] = articles
-    payload["bond_yields"] = fetch_us_bond_yields()
 
+def _write_payload(payload: Dict[str, Any], output_file: str | Path) -> None:
     output_path = Path(output_file)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def run_once(output_file: str | Path = _DEFAULT_OUTPUT, limit_per_query: int = 10) -> Dict[str, Any]:
+    payload = collect_data(limit_per_query=limit_per_query)
+    _write_payload(payload, output_file)
+    articles = payload["articles"]
 
     print("U.S. Treasury bond yields:")
     yields = payload["bond_yields"]
@@ -187,18 +219,89 @@ def run_once(output_file: str | Path = _DEFAULT_OUTPUT, limit_per_query: int = 1
     return payload
 
 
-def run_every_hour(interval_hours: float = 1.0, output_file: str | Path = _DEFAULT_OUTPUT, limit_per_query: int = 10) -> None:
-    interval_seconds = max(60.0, float(interval_hours) * 3600.0)
+async def _refresh_data(limit_per_query: int = 10) -> Dict[str, Any]:
+    """Refresh and cache data, serializing concurrent refresh requests."""
+    global _data_cache
+    async with _refresh_lock:
+        payload = await asyncio.to_thread(collect_data, limit_per_query)
+        await asyncio.to_thread(_write_payload, payload, _DEFAULT_OUTPUT)
+        _data_cache = payload
+        return payload
+
+
+async def _refresh_loop(interval_seconds: int | None = None) -> None:
+    refresh_interval = (
+        _REFRESH_INTERVAL_SECONDS if interval_seconds is None else interval_seconds
+    )
     while True:
-        run_once(output_file=output_file, limit_per_query=limit_per_query)
-        print(f"Sleeping for {interval_hours:.0f} hour(s)...")
-        time.sleep(interval_seconds)
+        try:
+            await _refresh_data(_LIMIT_PER_QUERY)
+        except Exception:
+            _logger.exception("Scheduled bond-yield refresh failed")
+        await asyncio.sleep(refresh_interval)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_: FastAPI):
+    refresh_task = asyncio.create_task(_refresh_loop())
+    try:
+        yield
+    finally:
+        refresh_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await refresh_task
+
+
+api = FastAPI(
+    title="U.S. Bond Yield News Agent",
+    description="U.S. Treasury yield quotes and related news.",
+    version="1.0.0",
+    lifespan=lifespan,
+)
+
+
+@api.get("/", response_class=HTMLResponse)
+async def dashboard(request: Request):
+    return _templates.TemplateResponse(
+        request,
+        "bond_yield_dashboard.html",
+        {"fetched_at": (_data_cache or {}).get("fetched_at")},
+    )
+
+
+@api.get("/api/data")
+async def get_dashboard_data() -> Dict[str, Any]:
+    if _data_cache is not None:
+        return _data_cache
+    try:
+        return await _refresh_data(_LIMIT_PER_QUERY)
+    except Exception as error:
+        _logger.exception("Initial bond-yield data fetch failed")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not fetch bond-yield data: {error}",
+        ) from error
+
+
+@api.post("/api/refresh")
+async def refresh_dashboard_data() -> Dict[str, Any]:
+    try:
+        return await _refresh_data(_LIMIT_PER_QUERY)
+    except Exception as error:
+        _logger.exception("Requested bond-yield refresh failed")
+        raise HTTPException(
+            status_code=503,
+            detail=f"Could not refresh bond-yield data: {error}",
+        ) from error
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Hourly U.S. bond-yield news agent")
-    parser.add_argument("--run-once", action="store_true", help="Fetch once and exit")
-    parser.add_argument("--interval-hours", type=float, default=1.0, help="Repeat interval in hours")
+    parser = argparse.ArgumentParser(description="U.S. bond-yield news dashboard")
+    parser.add_argument("--run-once", action="store_true", help="Fetch once, write JSON, and exit")
+    parser.add_argument("--serve", action="store_true", help="Start the FastAPI browser dashboard")
+    parser.add_argument("--host", default="127.0.0.1", help="Host for the web server")
+    parser.add_argument("--port", type=int, default=8001, help="Port for the web server")
+    parser.add_argument("--interval-hours", type=float, default=1.0, help="Scheduled refresh interval in hours")
     parser.add_argument("--limit-per-query", type=int, default=10, help="Max items per Google News query")
     parser.add_argument("--output", type=str, default=str(_DEFAULT_OUTPUT), help="JSON output file path")
     args = parser.parse_args()
@@ -207,11 +310,13 @@ def main() -> None:
         run_once(output_file=args.output, limit_per_query=args.limit_per_query)
         return
 
-    run_every_hour(
-        interval_hours=args.interval_hours,
-        output_file=args.output,
-        limit_per_query=args.limit_per_query,
-    )
+    if args.interval_hours <= 0:
+        parser.error("--interval-hours must be greater than zero")
+
+    global _REFRESH_INTERVAL_SECONDS, _LIMIT_PER_QUERY
+    _REFRESH_INTERVAL_SECONDS = max(60, int(args.interval_hours * 3600))
+    _LIMIT_PER_QUERY = args.limit_per_query
+    uvicorn.run(api, host=args.host, port=args.port)
 
 
 if __name__ == "__main__":

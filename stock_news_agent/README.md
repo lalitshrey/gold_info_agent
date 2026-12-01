@@ -43,9 +43,32 @@ curl 'http://localhost:8000/news?tickers=AAPL,TSLA&limit=20&days=7'
 - Google News query uses `when:<days>d` for recent articles.
 - Results include `sentiment.compound` in [-1, 1] (negative to positive).
 
+### U.S. Bond Yield Browser Dashboard
+
+Start the standalone FastAPI dashboard from the repository root:
+
+```bash
+python stock_news_agent/us_bond_yield_news_agent.py --serve
+```
+
+Then open http://127.0.0.1:8001/ in a browser. The dashboard fetches data on
+first load, refreshes it hourly while the server is running, and includes a
+**Refresh data** button for an immediate fetch.
+
+JSON endpoints:
+
+- `GET /api/data` — return the latest cached data, fetching it on first request.
+- `POST /api/refresh` — fetch and return fresh news and yield data.
+
+The JSON snapshot is also written to
+`stock_news_agent/bond_yield_news.json`. For a one-time command-line fetch:
+
+```bash
+python stock_news_agent/us_bond_yield_news_agent.py --run-once
+```
+
 ### UI
 
 - Root route `/` serves a simple Tailwind-based page to search tickers and view results.
 - You can pass query params in the URL like `/?tickers=AAPL,TSLA&limit=20&days=7`.
 - If running on a server, expose the port and open the URL from your machine.
-
